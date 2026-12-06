@@ -1,6 +1,9 @@
 # Local source documents may contain personal or restricted data.
 /docs/private-sources/
 
+# Historical local evidence retained outside version control.
+/.local-evidence/
+
 # Go binaries and test artifacts
 *.exe
 *.exe~

@@ -13,6 +13,7 @@
       "!!.tmp",
       "!!.cache",
       "!!.impeccable",
+      "!!.local-evidence",
       "!!.playwright-mcp",
       "!!test-results",
       "!!playwright-report",

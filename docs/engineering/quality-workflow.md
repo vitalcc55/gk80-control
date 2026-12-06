@@ -47,6 +47,7 @@ Go-тесты обычных профилей идут с `-count=1 -shuffle=on`
 ## Расширенные проверки
 
 - **Race** — `npm run check:race`. Запускает тесты `internal/browser`, `internal/core`, `internal/demo`, `internal/desktop`, `internal/diagnostics`, `internal/storage` и `internal/transport` с `-race` и CGO. Дочерний core, который процессные тесты собирают обычным `go build`, выполняется без инструментации. При отсутствии компилятора команда завершится ошибкой. Linux race проверяет переносимую Go-часть.
+- **Linux race на Windows** — `npm run check:race:docker` запускает тот же профиль в изолированном контейнере Docker Desktop. Подготовка, сеть и порядок уборки описаны в [окружении](development-environment.md#linux-race-в-docker-desktop).
 - **Coverage** — `npm run check:coverage`. Запускает весь переносимый Go-набор с `-coverpkg` для `internal/contract`, `internal/core` и `internal/demo`. Процент операторов Go — отчётная метрика без блокирующего порога. Из расчёта исключён только generated `internal/contract/models.gen.go`. Тестовые файлы Go не входят в профиль операторов. Запуск дочернего core без инструментации не добавляет исполненные им операторы в отчёт.
 - **Frontend coverage** выполняется в той же команде через V8 из закреплённого Vitest. Порог 90% относится к сумме ветвлений в явно перечисленных файлах `src/browser/BrowserApp.tsx`, `src/components/{ParametersScreen,TestsScreen}.tsx`, `src/desktop/{DesktopApp,History}.tsx` и `src/desktop/{browser-bridge,browser-responses,command-attempt-state,demo-input,demo-service}.ts`. Включены целые файлы, в том числе ветви форм для подготовленных состояний. Отдельные файлы fixtures, тестов и generated вне этой области. Отчёт учитывает выбранные исходники даже без импорта в тестах. Исходный Go-профиль, JSON и HTML frontend находятся в `.tmp/.codex/coverage-*`. Ошибки тестов и инструментов, некорректный Go-отчёт и недостижение порога frontend дают ненулевой код.
 - **Fuzz** — `npm run check:fuzz`. `FuzzCanonicalJSONNumber` проверяет точное значение и идентичность эквивалентных числовых записей, `FuzzInspectStartCommand` проверяет подтверждения запуска и воспроизводимость канонической команды. Для каждой цели выделено 10 секунд, до двух workers и до трёх секунд минимизации. Go пишет найденный пример в `testdata/fuzz/<цель>` внутри выведенного временного каталога `.tmp/.codex/fuzz-*`. Для воспроизведения из этого каталога выполните `go test -run '<цель>/<имя-примера>' ./internal/contract`. Успешный запуск удаляет свою копию.
@@ -63,10 +64,9 @@ Go-тесты обычных профилей идут с `-count=1 -shuffle=on`
 Для каждого прогона укажите `git rev-parse HEAD`, чистоту дерева, ОС, точную команду и результат. Например:
 
 ```text
-<SHA>, чистое дерево, Ubuntu 24.04 / WSL2
-npm run check:portable — код 0, Vitest/Chromium и процессный сценарий с SQLite пройдены
-npm run check:full — код 1, нативная проверка требует Windows
-Артефакты: лог прогона и test-results
+<SHA>, чистое дерево, Linux-контейнер Docker Desktop / WSL 2
+npm run check:race:docker — код 0, переносимые Go-пакеты проверены с race
+Ограничения: дочерний core без race, Windows/WebView2 не проверен
 ```
 
 ## Ручная приёмка

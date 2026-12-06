@@ -26,6 +26,7 @@
     "check:full": "npm run check:windows && npm run check:portable",
     "check:windows": "npm run check:host:native && node scripts/check-go.mjs --native && npm run contract:check && npm run contract:test",
     "check:race": "node scripts/check-go.mjs --race",
+    "check:race:docker": "node scripts/docker-race.mjs",
     "check:coverage": "node scripts/check-coverage.mjs",
     "check:fuzz": "node scripts/check-fuzz.mjs",
     "check:deps": "node scripts/check-dependencies.mjs"
