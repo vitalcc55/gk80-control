@@ -57,13 +57,14 @@ func TestHistoryFlushesBeforeWorkerFinishes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	engine, err := demo.NewEngine(context.Background(), store, demo.NewSimulator(), uuid.New())
 	if err != nil {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	defer closeGatedCore(t, &cleanupConfirmed, nil, leases)
 	owner, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatal(err)
@@ -74,15 +75,26 @@ func TestHistoryFlushesBeforeWorkerFinishes(t *testing.T) {
 		t.Fatal(err)
 	}
 	gate := &gatedListener{Listener: listener, entered: make(chan struct{}), release: make(chan struct{})}
-	var release sync.Once
-	defer release.Do(func() { close(gate.release) })
+	release := sync.OnceFunc(func() { close(gate.release) })
 	handlerDone := make(chan struct{})
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 		close(handlerDone)
 	}), WriteTimeout: 5 * time.Second}
-	defer func() { _ = server.Close() }()
-	go func() { _ = server.Serve(gate) }()
+	serveDone := make(chan struct{})
+	var clientFinished chan struct{}
+	defer func() {
+		release()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			t.Errorf("gated HTTP server shutdown unconfirmed; Store.Close skipped: %v", err)
+			cleanupConfirmed = false
+			return
+		}
+		cleanupConfirmed = finishGatedHTTP(t, handler, release, serveDone, clientFinished)
+	}()
+	go func() { defer close(serveDone); _ = server.Serve(gate) }()
 	req, err := http.NewRequest(http.MethodGet, "http://"+listener.Addr().String()+"/v1/tests", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +102,9 @@ func TestHistoryFlushesBeforeWorkerFinishes(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret")
 	req.Header.Set(leaseHeader, owner.id.String())
 	clientDone := make(chan error, 1)
+	clientFinished = make(chan struct{})
 	go func() {
+		defer close(clientFinished)
 		response, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 		if err == nil {
 			err = response.Body.Close()
@@ -113,7 +127,7 @@ func TestHistoryFlushesBeforeWorkerFinishes(t *testing.T) {
 		t.Fatal("flush was not tracked")
 	default:
 	}
-	release.Do(func() { close(gate.release) })
+	release()
 	select {
 	case err := <-clientDone:
 		if err != nil {
