@@ -743,10 +743,10 @@ func TestNativeStreamReceivesCoreEvents(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 28*time.Second)
 	defer cancel()
 	process, handshake, err := Start(ctx, executable, t.TempDir(), "test", "0.1.0")
+	cleanupOwnedCore(t, process)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = process.Close(context.Background()) })
 	client := process.client
 	lease, err := client.AcquireLease(ctx, uuid.New(), nil)
 	if err != nil {

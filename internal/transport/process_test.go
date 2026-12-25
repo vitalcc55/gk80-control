@@ -90,14 +90,30 @@ func buildCore(t *testing.T) string {
 	return coreBuild.path
 }
 
+// A failed Start can still return a child whose termination is unconfirmed.
+func cleanupOwnedCore(t *testing.T, child *Process) {
+	t.Helper()
+	if child == nil {
+		return
+	}
+	t.Cleanup(func() {
+		err := child.Close(context.Background())
+		select {
+		case <-child.Done(): // An expected crash may report a non-zero exit status.
+		default:
+			t.Errorf("owned Core (PID %d) did not exit: %v", child.PID(), err)
+		}
+	})
+}
+
 func TestCoreProcessHandshakeAuthorizationAndProfileOwnership(t *testing.T) {
 	executable := buildCore(t)
 	profileDir := t.TempDir()
 	process, handshake, err := Start(context.Background(), executable, profileDir, "test", "0.1.0")
+	cleanupOwnedCore(t, process)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = process.Close(context.Background()) })
 	if process.PID() == os.Getpid() || !handshake.Demo || handshake.ApiVersion != "v1" {
 		t.Fatal("unexpected core identity")
 	}
@@ -167,10 +183,10 @@ func TestCoreProcessHandshakeAuthorizationAndProfileOwnership(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	reopened, _, err := Start(ctx, executable, profileDir, "test", "0.1.0")
+	cleanupOwnedCore(t, reopened)
 	if err != nil {
 		t.Fatalf("profile not released: %v", err)
 	}
-	t.Cleanup(func() { _ = reopened.Close(context.Background()) })
 	if err := reopened.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -184,10 +200,10 @@ func TestCoreProcessHandshakeAuthorizationAndProfileOwnership(t *testing.T) {
 	}
 	_ = reopened.Close(context.Background())
 	afterCrash, _, err := Start(context.Background(), executable, profileDir, "test", "0.1.0")
+	cleanupOwnedCore(t, afterCrash)
 	if err != nil {
 		t.Fatalf("profile not released after core crash: %v", err)
 	}
-	t.Cleanup(func() { _ = afterCrash.Close(context.Background()) })
 	if err := afterCrash.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -200,10 +216,10 @@ func TestCoreDiagnosticFallbackReachesHostAsSafeSignal(t *testing.T) {
 		t.Fatal(err)
 	}
 	process, _, err := Start(context.Background(), executable, profileDir, "test", "0.1.0")
+	cleanupOwnedCore(t, process)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = process.Close(context.Background()) })
 	select {
 	case <-process.DiagnosticsDegraded():
 	case <-time.After(3 * time.Second):
@@ -484,6 +500,7 @@ func TestCoreRecoversUnfinishedRecordWithoutResuming(t *testing.T) {
 		t.Fatal(err)
 	}
 	process, _, err := Start(ctx, buildCore(t), dir, "test", "0.1.0")
+	cleanupOwnedCore(t, process)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1146,10 +1163,10 @@ func TestCoreProcessRunsSimulatorAndPersistsStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	reopened, _, err := Start(ctx, buildCore(t), profileDir, "test", "0.1.0")
+	cleanupOwnedCore(t, reopened)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = reopened.Close(ctx) })
 	var newLease contract.UiLease
 	if status := processAPI(t, reopened, "POST", "/v1/ui-lease", fmt.Sprintf(`{"clientId":%q}`, uuid.NewString()), "", &newLease); status != http.StatusOK {
 		t.Fatalf("reopened lease: %d", status)
@@ -1305,10 +1322,10 @@ func TestCoreProcessEventsAndLease(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	process, handshake, err := Start(ctx, buildCore(t), dir, "test", "0.1.0")
+	cleanupOwnedCore(t, process)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = process.Close(ctx) })
 	var lease contract.UiLease
 	if code := processAPI(t, process, "POST", "/v1/ui-lease", fmt.Sprintf(`{"clientId":%q}`, uuid.NewString()), "", &lease); code != http.StatusOK {
 		t.Fatalf("lease: %d", code)
@@ -1441,10 +1458,10 @@ func TestCoreProcessClosesStreamOnOwnerExit(t *testing.T) {
 	dir := t.TempDir()
 	executable := buildCore(t)
 	process, handshake, err := Start(ctx, executable, dir, "test", "0.1.0")
+	cleanupOwnedCore(t, process)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = process.Close(ctx) })
 	var lease contract.UiLease
 	if code := processAPI(t, process, "POST", "/v1/ui-lease", fmt.Sprintf(`{"clientId":%q}`, uuid.NewString()), "", &lease); code != http.StatusOK {
 		t.Fatalf("lease: %d", code)
@@ -1467,10 +1484,10 @@ func TestCoreProcessClosesStreamOnOwnerExit(t *testing.T) {
 	}
 	assertStreamClosed(t, conn)
 	next, nextHandshake, err := Start(ctx, executable, dir, "test", "0.1.0")
+	cleanupOwnedCore(t, next)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = next.Close(ctx) })
 	if nextHandshake.BackendRunId == handshake.BackendRunId {
 		t.Fatal("core identity was reused")
 	}
