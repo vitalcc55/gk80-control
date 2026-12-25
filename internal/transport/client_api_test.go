@@ -63,10 +63,10 @@ func TestNativeClientRunsAndReopensDemo(t *testing.T) {
 	profileDir := t.TempDir()
 	executable := buildCore(t)
 	process, handshake, err := Start(ctx, executable, profileDir, "test", "0.1.0")
+	cleanupOwnedCore(t, process)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = process.Close(ctx) })
 	client := process.client
 	lease, err := client.AcquireLease(ctx, uuid.New(), nil)
 	if err != nil {
@@ -234,10 +234,10 @@ func TestNativeClientRunsAndReopensDemo(t *testing.T) {
 		t.Fatal(err)
 	}
 	reopened, nextHandshake, err := Start(ctx, executable, profileDir, "test", "0.1.0")
+	cleanupOwnedCore(t, reopened)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = reopened.Close(ctx) })
 	if nextHandshake.BackendRunId == handshake.BackendRunId {
 		t.Fatal("run identity reused")
 	}
