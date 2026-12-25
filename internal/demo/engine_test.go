@@ -726,7 +726,7 @@ func closeConfirmedStore(t *testing.T, store *storage.Store, confirmed *bool) {
 }
 
 // The simulation's own shutdown must follow removal of any artificial gate.
-func finishGatedEngine(t *testing.T, engine *Engine, release func(), callDone <-chan struct{}) bool {
+func finishGatedEngine(t *testing.T, engine *Engine, release func(), callDone <-chan struct{}, reason string) bool {
 	t.Helper()
 	release()
 	if callDone != nil {
@@ -737,7 +737,7 @@ func finishGatedEngine(t *testing.T, engine *Engine, release func(), callDone <-
 			return false
 		}
 	}
-	if err := engine.Shutdown(context.Background(), "test_cleanup"); err != nil {
+	if err := engine.Shutdown(context.Background(), reason); err != nil {
 		t.Errorf("gated Engine shutdown unconfirmed; Store.Close skipped: %v", err)
 		return false
 	}
@@ -766,7 +766,7 @@ func TestStopDoesNotWaitForDelayedStartAndPreventsLateStart(t *testing.T) {
 	}
 	startDone := make(chan struct{})
 	release := sync.OnceFunc(func() { close(delayed.release) })
-	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, startDone) }()
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, startDone, "test_cleanup") }()
 	go func() {
 		_, _ = engine.Start(ctx, id, contract.StartTestCommand{CommandId: uuid.New(), ExpectedRevision: 1, ValveClosed: true, ConnectionConfirmed: true})
 		close(startDone)
@@ -813,7 +813,7 @@ func TestNaturalCompletionStopsWhenMeasurementWriteStalls(t *testing.T) {
 	simulator := &countedSimulator{}
 	engine := newTestEngine(t, blocked, simulator, uuid.New())
 	release := sync.OnceFunc(func() { close(blocked.release) })
-	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, nil) }()
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, nil, "test_cleanup") }()
 	created, err := engine.Create(ctx, command(300))
 	if err != nil || created.TestId == nil {
 		t.Fatalf("create: %v", err)
@@ -900,7 +900,7 @@ func TestStopBypassesBlockedMeasurementStorage(t *testing.T) {
 	simulator := &countedSimulator{}
 	engine := newTestEngine(t, blocked, simulator, uuid.New())
 	release := sync.OnceFunc(func() { close(blocked.release) })
-	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, nil) }()
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, nil, "test_cleanup") }()
 	created, err := engine.Create(ctx, command(60))
 	if err != nil || created.TestId == nil {
 		t.Fatalf("create: %v", err)
@@ -1352,10 +1352,14 @@ func TestStopPreventsSimulatorStartAfterDelayedConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	delayed := &stalledConfirm{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	simulator := &countedSimulator{}
 	engine := newTestEngine(t, delayed, simulator, uuid.New())
+	release := sync.OnceFunc(func() { close(delayed.release) })
+	var confirmDone chan struct{}
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, confirmDone, "test_cleanup") }()
 	created, err := engine.Create(ctx, command(60))
 	if err != nil || created.TestId == nil {
 		t.Fatalf("create: %v", err)
@@ -1369,7 +1373,7 @@ func TestStopPreventsSimulatorStartAfterDelayedConfirmation(t *testing.T) {
 	if state.PendingAction == nil || state.Record == nil {
 		t.Fatal("missing action")
 	}
-	confirmDone := make(chan struct{})
+	confirmDone = make(chan struct{})
 	go func() {
 		_, _ = engine.Confirm(ctx, id, state.PendingAction.ActionId, contract.ConfirmActionCommand{CommandId: uuid.New(), ExpectedRevision: 2})
 		close(confirmDone)
@@ -1379,7 +1383,7 @@ func TestStopPreventsSimulatorStartAfterDelayedConfirmation(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, engine, func(state State) bool { return state.Stop != nil && state.Stop.Status == "completed" })
-	close(delayed.release)
+	release()
 	<-confirmDone
 	if simulator.starts.Load() != 0 || simulator.stops.Load() != 1 {
 		t.Fatalf("late action: starts=%d stops=%d", simulator.starts.Load(), simulator.stops.Load())
@@ -1407,10 +1411,14 @@ func TestRevocationStopsCreateCommittedBeforeResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldExactCreate{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	sim := &countedSimulator{}
 	engine := newTestEngine(t, held, sim, uuid.New())
+	release := sync.OnceFunc(func() { close(held.release) })
+	var done chan struct{}
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, done, "test_cleanup") }()
 	controller, err := engine.GrantControl()
 	if err != nil {
 		t.Fatal(err)
@@ -1425,7 +1433,7 @@ func TestRevocationStopsCreateCommittedBeforeResponse(t *testing.T) {
 	if err != nil || !input.Valid {
 		t.Fatalf("input: %v", err)
 	}
-	done := make(chan struct{})
+	done = make(chan struct{})
 	go func() { _, _ = controller.CreateExact(context.Background(), cmd, input.Identity); close(done) }()
 	select {
 	case <-held.entered:
@@ -1440,7 +1448,7 @@ func TestRevocationStopsCreateCommittedBeforeResponse(t *testing.T) {
 	if _, err := next.Create(context.Background(), command(60)); !errors.Is(err, ErrBusy) {
 		t.Fatalf("pending create admitted another action: %v", err)
 	}
-	close(held.release)
+	release()
 	<-done
 	state := waitFor(t, engine, func(state State) bool {
 		return state.Record != nil && state.Record.Stage == "finished" && state.Record.SaveStatus == "saved"
@@ -1505,10 +1513,14 @@ func TestRevocationPreventsLateConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	delayed := &stalledConfirm{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	sim := &countedSimulator{}
 	engine := newTestEngine(t, delayed, sim, uuid.New())
+	release := sync.OnceFunc(func() { close(delayed.release) })
+	var done chan struct{}
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, done, "test_cleanup") }()
 	controller, err := engine.GrantControl()
 	if err != nil {
 		t.Fatal(err)
@@ -1526,7 +1538,7 @@ func TestRevocationPreventsLateConfirmation(t *testing.T) {
 	if action == nil {
 		t.Fatal("missing action")
 	}
-	done := make(chan struct{})
+	done = make(chan struct{})
 	go func() {
 		_, _ = controller.Confirm(context.Background(), id, action.ActionId, contract.ConfirmActionCommand{CommandId: uuid.New(), ExpectedRevision: 2})
 		close(done)
@@ -1537,7 +1549,7 @@ func TestRevocationPreventsLateConfirmation(t *testing.T) {
 		t.Fatal("confirm did not enter")
 	}
 	controller.Revoke("ui_lost")
-	close(delayed.release)
+	release()
 	<-done
 	waitFor(t, engine, func(state State) bool {
 		return state.Record != nil && state.Record.Stage == "finished" && state.Record.SaveStatus == "saved"
@@ -1558,7 +1570,7 @@ func TestShutdownStopsSimulatorWithoutWaitingForBlockedWriter(t *testing.T) {
 	sim := &countedSimulator{}
 	engine := newTestEngine(t, blocked, sim, uuid.New())
 	release := sync.OnceFunc(func() { close(blocked.release) })
-	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, nil) }()
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, nil, "test_cleanup") }()
 	created, err := engine.Create(context.Background(), command(60))
 	if err != nil || created.TestId == nil {
 		t.Fatalf("create: %v", err)
@@ -1632,9 +1644,34 @@ func TestShutdownWaitsForNaturalCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldComplete{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	engine := newTestEngine(t, held, &countedSimulator{}, uuid.New())
+	release := sync.OnceFunc(func() { close(held.release) })
+	var shutdownReturned chan struct{}
+	var shutdownErr error
+	var completionDone <-chan struct{}
+	defer func() {
+		release()
+		if shutdownReturned != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			// An early return by Shutdown is not proof that the actual completion worker stopped.
+			for _, done := range []<-chan struct{}{shutdownReturned, completionDone} {
+				if err := waitForStop(cleanupCtx, done); err != nil {
+					t.Errorf("natural completion or Shutdown caller unconfirmed; Store.Close skipped: %v", err)
+					cleanupConfirmed = false
+					return
+				}
+			}
+			if shutdownErr == nil {
+				return
+			}
+		}
+		// The first attempt may have returned before the gate was released.
+		cleanupConfirmed = finishGatedEngine(t, engine, release, nil, "owner_lost")
+	}()
 	advanceMeasurementOnNextSample(engine)
 	created, err := engine.Create(context.Background(), command(60))
 	if err != nil || created.TestId == nil {
@@ -1657,18 +1694,32 @@ func TestShutdownWaitsForNaturalCompletion(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("complete did not enter")
 	}
+	engine.mu.Lock()
+	if engine.active != nil {
+		completionDone = engine.active.finishDone
+	}
+	engine.mu.Unlock()
+	if completionDone == nil {
+		t.Fatal("natural completion worker not found")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- engine.Shutdown(ctx, "owner_lost") }()
+	shutdownReturned = make(chan struct{})
+	go func() {
+		shutdownErr = engine.Shutdown(ctx, "owner_lost")
+		close(shutdownReturned)
+	}()
 	select {
-	case err := <-done:
-		t.Fatalf("shutdown returned before completion: %v", err)
+	case <-shutdownReturned:
+		t.Fatalf("shutdown returned before completion: %v", shutdownErr)
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(held.release)
-	if err := <-done; err != nil {
-		t.Fatalf("shutdown: %v", err)
+	release()
+	if err := waitForStop(ctx, shutdownReturned); err != nil {
+		t.Fatalf("shutdown caller: %v", err)
+	}
+	if shutdownErr != nil {
+		t.Fatalf("shutdown: %v", shutdownErr)
 	}
 }
 
@@ -1830,9 +1881,16 @@ func TestShutdownDeadlineIncludesUnresponsiveCreateLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldExactLookup{lostExactCreateResponse: &lostExactCreateResponse{Store: store}, entered: make(chan struct{}), release: make(chan struct{})}
 	engine := newTestEngine(t, held, &countedSimulator{}, uuid.New())
+	release := sync.OnceFunc(func() {
+		held.block.Store(false)
+		close(held.release)
+	})
+	var shutdownReturned chan struct{}
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, shutdownReturned, "owner_lost") }()
 	validator, err := contract.NewInputValidator()
 	if err != nil {
 		t.Fatal(err)
@@ -1850,7 +1908,11 @@ func TestShutdownDeadlineIncludesUnresponsiveCreateLookup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- engine.Shutdown(ctx, "owner_lost") }()
+	shutdownReturned = make(chan struct{})
+	go func() {
+		defer close(shutdownReturned)
+		done <- engine.Shutdown(ctx, "owner_lost")
+	}()
 	select {
 	case <-held.entered:
 	case <-time.After(5 * time.Second):
@@ -1864,8 +1926,7 @@ func TestShutdownDeadlineIncludesUnresponsiveCreateLookup(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("shutdown exceeded deadline")
 	}
-	held.block.Store(false)
-	close(held.release)
+	release()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		err := engine.Refresh(context.Background())
@@ -2033,22 +2094,31 @@ func TestStopLookupCannotReturnAfterRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	wrapped := &heldStopLookup{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	engine := newTestEngine(t, wrapped, &countedSimulator{}, uuid.New())
+	release := sync.OnceFunc(func() { close(wrapped.release) })
+	var callDone chan struct{}
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, callDone, "test_cleanup") }()
 	controller, err := engine.GrantControl()
 	if err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { _, err := controller.Stop(context.Background(), uuid.New(), uuid.New()); done <- err }()
+	callDone = make(chan struct{})
+	go func() {
+		defer close(callDone)
+		_, err := controller.Stop(context.Background(), uuid.New(), uuid.New())
+		done <- err
+	}()
 	select {
 	case <-wrapped.entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("lookup did not start")
 	}
 	controller.Revoke("ui_lost")
-	close(wrapped.release)
+	release()
 	if err := <-done; !errors.Is(err, ErrControlRevoked) {
 		t.Fatalf("stop lookup: %v", err)
 	}
@@ -2075,9 +2145,13 @@ func TestStartReplayCannotReturnAfterRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	wrapped := &heldStartLookup{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	engine := newTestEngine(t, wrapped, &countedSimulator{}, uuid.New())
+	release := sync.OnceFunc(func() { close(wrapped.release) })
+	var callDone chan struct{}
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, callDone, "test_cleanup") }()
 	controller, err := engine.GrantControl()
 	if err != nil {
 		t.Fatal(err)
@@ -2092,14 +2166,19 @@ func TestStartReplayCannotReturnAfterRevocation(t *testing.T) {
 	}
 	wrapped.block.Store(true)
 	done := make(chan error, 1)
-	go func() { _, err := controller.Start(context.Background(), *created.TestId, start); done <- err }()
+	callDone = make(chan struct{})
+	go func() {
+		defer close(callDone)
+		_, err := controller.Start(context.Background(), *created.TestId, start)
+		done <- err
+	}()
 	select {
 	case <-wrapped.entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("lookup did not start")
 	}
 	controller.Revoke("ui_lost")
-	close(wrapped.release)
+	release()
 	if err := <-done; !errors.Is(err, ErrControlRevoked) {
 		t.Fatalf("replay: %v", err)
 	}
@@ -2290,9 +2369,13 @@ func TestExpiredControlStopsWaitingStartBeforeTimerRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldStartWrite{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	engine := newTestEngine(t, held, &countedSimulator{}, uuid.New())
+	release := sync.OnceFunc(func() { close(held.release) })
+	var callDone chan struct{}
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, callDone, "test_cleanup") }()
 	controller, err := engine.GrantControl()
 	if err != nil {
 		t.Fatal(err)
@@ -2306,7 +2389,12 @@ func TestExpiredControlStopsWaitingStartBeforeTimerRuns(t *testing.T) {
 	}
 	cmd := contract.StartTestCommand{CommandId: uuid.New(), ExpectedRevision: 1, ValveClosed: true, ConnectionConfirmed: true}
 	done := make(chan error, 1)
-	go func() { _, err := controller.Start(context.Background(), *created.TestId, cmd); done <- err }()
+	callDone = make(chan struct{})
+	go func() {
+		defer close(callDone)
+		_, err := controller.Start(context.Background(), *created.TestId, cmd)
+		done <- err
+	}()
 	select {
 	case <-held.entered:
 	case <-time.After(5 * time.Second):
@@ -2314,7 +2402,7 @@ func TestExpiredControlStopsWaitingStartBeforeTimerRuns(t *testing.T) {
 	}
 	engine.mu.Lock()
 	controller.expiresAt = time.Now().Add(-time.Second)
-	close(held.release)
+	release()
 	engine.mu.Unlock()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("start: %v", err)
@@ -2408,10 +2496,14 @@ func TestLateLookupFailureDoesNotStopNewOwnerRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldFailedExactLookup{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	sim := &countedSimulator{}
 	engine := newTestEngine(t, held, sim, uuid.New())
+	release := sync.OnceFunc(func() { close(held.release) })
+	var callDone chan struct{}
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, callDone, "test_cleanup") }()
 	first, err := engine.GrantControl()
 	if err != nil {
 		t.Fatal(err)
@@ -2437,7 +2529,9 @@ func TestLateLookupFailureDoesNotStopNewOwnerRun(t *testing.T) {
 	}
 	start(first, *created.TestId)
 	done := make(chan error, 1)
+	callDone = make(chan struct{})
 	go func() {
+		defer close(callDone)
 		_, err := first.LookupCreateExact(context.Background(), command(60), []byte("test"))
 		done <- err
 	}()
@@ -2468,7 +2562,7 @@ func TestLateLookupFailureDoesNotStopNewOwnerRun(t *testing.T) {
 		t.Fatalf("new create: %v", err)
 	}
 	start(second, *nextCreated.TestId)
-	close(held.release)
+	release()
 	if err := <-done; !errors.Is(err, ErrControlRevoked) {
 		t.Fatalf("old lookup: %v", err)
 	}
@@ -2508,10 +2602,15 @@ func TestStalledStartCompletionStopsSimulatorWithoutOperator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldCompleteStart{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	sim := &countedSimulator{}
 	engine := newTestEngine(t, held, sim, uuid.New())
+	release := sync.OnceFunc(func() { close(held.release) })
+	var callDone chan struct{}
+	finish := sync.OnceValue(func() bool { return finishGatedEngine(t, engine, release, callDone, "owner_lost") })
+	defer func() { cleanupConfirmed = finish() }()
 	controller, err := engine.GrantControl()
 	if err != nil {
 		t.Fatal(err)
@@ -2530,7 +2629,9 @@ func TestStalledStartCompletionStopsSimulatorWithoutOperator(t *testing.T) {
 		t.Fatal("missing action")
 	}
 	done := make(chan error, 1)
+	callDone = make(chan struct{})
 	go func() {
+		defer close(callDone)
 		_, err := controller.Confirm(context.Background(), id, action.ActionId, contract.ConfirmActionCommand{CommandId: uuid.New(), ExpectedRevision: 2})
 		done <- err
 	}()
@@ -2554,14 +2655,12 @@ func TestStalledStartCompletionStopsSimulatorWithoutOperator(t *testing.T) {
 	if !errors.Is(shutdownErr, ErrShutdownUnconfirmed) || !errors.Is(shutdownErr, context.DeadlineExceeded) {
 		t.Fatalf("shutdown while completion is stuck: %v", shutdownErr)
 	}
-	close(held.release)
+	release()
 	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("completion: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := engine.Shutdown(ctx, "owner_lost"); err != nil {
-		t.Fatal(err)
+	if !finish() {
+		return
 	}
 	if sim.stops.Load() != 1 {
 		t.Fatalf("late completion repeated stop: %d", sim.stops.Load())
@@ -2573,9 +2672,14 @@ func TestStartCompletionIsReportedAfterConcurrentStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldCompleteStart{Store: store, entered: make(chan struct{}), release: make(chan struct{}), commitBeforeWait: true}
 	engine := newTestEngine(t, held, &countedSimulator{}, uuid.New())
+	release := sync.OnceFunc(func() { close(held.release) })
+	var callDone chan struct{}
+	finish := sync.OnceValue(func() bool { return finishGatedEngine(t, engine, release, callDone, "owner_lost") })
+	defer func() { cleanupConfirmed = finish() }()
 	events, _ := engine.CommandEvents()
 	controller, err := engine.GrantControl()
 	if err != nil {
@@ -2595,7 +2699,9 @@ func TestStartCompletionIsReportedAfterConcurrentStop(t *testing.T) {
 		t.Fatal("missing action")
 	}
 	done := make(chan error, 1)
+	callDone = make(chan struct{})
 	go func() {
+		defer close(callDone)
 		_, err := controller.Confirm(context.Background(), id, state.PendingAction.ActionId, contract.ConfirmActionCommand{CommandId: uuid.New(), ExpectedRevision: state.Revision})
 		done <- err
 	}()
@@ -2607,14 +2713,14 @@ func TestStartCompletionIsReportedAfterConcurrentStop(t *testing.T) {
 	if _, err := controller.Stop(context.Background(), id, state.Record.StopCommandId); err != nil {
 		t.Fatal(err)
 	}
-	close(held.release)
+	release()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := engine.Shutdown(ctx, "owner_lost"); err != nil {
-		t.Fatal(err)
+	if !finish() {
+		return
 	}
 	startStatus, err := store.Command(ctx, startID)
 	if err != nil || startStatus.Status != "completed" {
@@ -2672,10 +2778,14 @@ func TestLateCommittedStartCompletionDoesNotResumeMeasurement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldCompleteStart{Store: store, entered: make(chan struct{}), release: make(chan struct{}), commitBeforeWait: true}
 	sim := &countedSimulator{}
 	engine := newTestEngine(t, held, sim, uuid.New())
+	release := sync.OnceFunc(func() { close(held.release) })
+	var callDone chan struct{}
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, callDone, "owner_lost") }()
 	events, _ := engine.CommandEvents()
 	controller, err := engine.GrantControl()
 	if err != nil {
@@ -2695,7 +2805,9 @@ func TestLateCommittedStartCompletionDoesNotResumeMeasurement(t *testing.T) {
 		t.Fatal("missing action")
 	}
 	done := make(chan error, 1)
+	callDone = make(chan struct{})
 	go func() {
+		defer close(callDone)
 		_, err := controller.Confirm(context.Background(), id, state.PendingAction.ActionId, contract.ConfirmActionCommand{CommandId: uuid.New(), ExpectedRevision: state.Revision})
 		done <- err
 	}()
@@ -2708,7 +2820,7 @@ func TestLateCommittedStartCompletionDoesNotResumeMeasurement(t *testing.T) {
 	if sim.starts.Load() != 1 || sim.stops.Load() != 1 || len(state.Measurements) != 0 {
 		t.Fatalf("late completion state: %+v", state)
 	}
-	close(held.release)
+	release()
 	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("completion: %v", err)
 	}
@@ -2722,11 +2834,6 @@ func TestLateCommittedStartCompletionDoesNotResumeMeasurement(t *testing.T) {
 		default:
 			if !found {
 				t.Fatal("confirmed completion not reported")
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := engine.Shutdown(ctx, "owner_lost"); err != nil {
-				t.Fatal(err)
 			}
 			return
 		}

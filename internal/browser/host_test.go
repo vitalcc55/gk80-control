@@ -94,18 +94,53 @@ func TestHostShutdownBoundsStalledChannelClose(t *testing.T) {
 	fake := &routeService{}
 	host, err := newHost(blocked, fake, fake, fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("demo")}}, Preview)
 	if err != nil {
+		_ = listener.Close()
 		t.Fatal(err)
 	}
-	go func() { _ = host.Serve() }()
+	serveDone := make(chan error, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	var conn *websocket.Conn
+	var shutdownDone <-chan struct{}
+	t.Cleanup(func() {
+		close(blocked.release)
+		cancel()
+		if shutdownDone != nil {
+			cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			select {
+			case <-shutdownDone:
+			case <-cleanup.Done():
+				t.Error("first shutdown caller did not finish during cleanup")
+				return
+			}
+		}
+		// The first Shutdown intentionally has an expired deadline and may not
+		// have joined revocation. Confirm shutdown with a fresh context.
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if err := host.Shutdown(cleanup); err != nil {
+			t.Errorf("cleanup after release: %v", err)
+			return
+		}
+		if conn != nil {
+			_ = conn.CloseNow()
+		}
+		select {
+		case err := <-serveDone:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-cleanup.Done():
+			t.Error("host Serve did not finish during cleanup")
+		}
+	})
+	go func() { serveDone <- host.Serve() }()
 	base := "http://" + listener.Addr().String()
 	headers := http.Header{"Origin": []string{base}}
-	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(base, "http")+"/api/session/stream", &websocket.DialOptions{HTTPHeader: headers, Subprotocols: []string{"gk80-v1"}})
+	conn, _, err = websocket.Dial(ctx, "ws"+strings.TrimPrefix(base, "http")+"/api/session/stream", &websocket.DialOptions{HTTPHeader: headers, Subprotocols: []string{"gk80-v1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = conn.CloseNow() }()
 	_, body, err := conn.Read(ctx)
 	if err != nil || !json.Valid(body) {
 		t.Fatal("channel not admitted")
@@ -114,7 +149,12 @@ func TestHostShutdownBoundsStalledChannelClose(t *testing.T) {
 	deadline, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer stop()
 	result := make(chan error, 1)
-	go func() { result <- host.Shutdown(deadline) }()
+	done := make(chan struct{})
+	shutdownDone = done
+	go func() {
+		defer close(done)
+		result <- host.Shutdown(deadline)
+	}()
 	select {
 	case <-blocked.entered:
 	case <-ctx.Done():
@@ -127,10 +167,6 @@ func TestHostShutdownBoundsStalledChannelClose(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("shutdown exceeded its deadline")
-	}
-	close(blocked.release)
-	if err := host.Shutdown(ctx); err != nil {
-		t.Fatalf("cleanup after release: %v", err)
 	}
 }
 
@@ -157,20 +193,44 @@ func TestHostBoundsConcurrentAssetReads(t *testing.T) {
 	fake := &routeService{}
 	host, err := newHost(listener, fake, fake, assets, Preview)
 	if err != nil {
+		_ = listener.Close()
 		t.Fatal(err)
 	}
-	go func() { _ = host.Serve() }()
+	serveDone := make(chan error, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	defer func() {
-		if err := host.Shutdown(ctx); err != nil {
+	completed := make(chan struct{}, 4)
+	launched := 0
+	t.Cleanup(func() {
+		close(assets.release)
+		cancel()
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if err := host.Shutdown(cleanup); err != nil {
 			t.Error(err)
 		}
-	}()
-	defer close(assets.release)
+		for range launched {
+			select {
+			case <-completed:
+			case <-cleanup.Done():
+				t.Error("asset request did not finish during cleanup")
+				return
+			}
+		}
+		select {
+		case err := <-serveDone:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-cleanup.Done():
+			t.Error("host Serve did not finish during cleanup")
+		}
+	})
+	go func() { serveDone <- host.Serve() }()
 	url := "http://" + listener.Addr().String() + "/slow.js"
 	for range 4 {
+		launched++
 		go func() {
+			defer func() { completed <- struct{}{} }()
 			r, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 			if response, err := http.DefaultClient.Do(r); err == nil {
 				_ = response.Body.Close()

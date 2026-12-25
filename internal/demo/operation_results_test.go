@@ -62,17 +62,29 @@ func TestLateFinalResultDoesNotReplaceNewRun(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = store.Close() }()
+			cleanupConfirmed := true
+			defer closeConfirmedStore(t, store, &cleanupConfirmed)
 			wrapped := &finalResultRepository{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
-			defer func() {
-				select {
-				case <-wrapped.release:
-				default:
-					close(wrapped.release)
-				}
-			}()
 			simulator := &countedSimulator{}
 			engine := newTestEngine(t, wrapped, simulator, uuid.New())
+			release := sync.OnceFunc(func() { close(wrapped.release) })
+			var retiredDone <-chan struct{}
+			finish := sync.OnceValue(func() bool {
+				if retiredDone == nil {
+					// The test has not installed the synthetic run yet.
+					return finishGatedEngine(t, engine, release, nil, "test_cleanup")
+				}
+				// Wait for the real, retired run only. Shutdown must not act on the synthetic replacement.
+				release()
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := waitForStop(cleanupCtx, retiredDone); err != nil {
+					t.Errorf("retired run completion unconfirmed; Store.Close skipped: %v", err)
+					return false
+				}
+				return true
+			})
+			defer func() { cleanupConfirmed = finish() }()
 			advanceMeasurementOnNextSample(engine)
 			created, err := engine.Create(ctx, command(60))
 			if err != nil {
@@ -100,17 +112,22 @@ func TestLateFinalResultDoesNotReplaceNewRun(t *testing.T) {
 			// test while finalization is pending (normal admission forbids that).
 			engine.mu.Lock()
 			old := engine.active
-			done := old.finishDone
-			if operation == "finishStop" {
-				done = old.stopDone
+			if old != nil {
+				retiredDone = old.finishDone
+				if operation == "finishStop" {
+					retiredDone = old.stopDone
+				}
+			}
+			if retiredDone == nil {
+				engine.mu.Unlock()
+				t.Fatal("real run completion worker not found")
 			}
 			replacement := &run{record: contract.TestRecord{TestId: uuid.New(), Stage: "preparing", SaveStatus: "pending"}, revision: 333}
 			engine.active = replacement
 			engine.revision = replacement.revision
 			engine.mu.Unlock()
-			close(wrapped.release)
-			if err := waitForStop(ctx, done); err != nil {
-				t.Fatal(err)
+			if !finish() {
+				return
 			}
 			state := engine.State()
 			if state.Record.TestId != replacement.record.TestId || state.Record.Stage != "preparing" || state.Record.SaveStatus != "pending" || state.Revision != 333 {
@@ -307,17 +324,13 @@ func TestUnknownCommittedStartResultDoesNotClaimSavedOrRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = store.Close() }()
+			cleanupConfirmed := true
+			defer closeConfirmedStore(t, store, &cleanupConfirmed)
 			wrapped := &lostStartResult{Store: store, operation: operation, stopEntered: make(chan struct{}), stopRelease: make(chan struct{})}
-			defer func() {
-				select {
-				case <-wrapped.stopRelease:
-				default:
-					close(wrapped.stopRelease)
-				}
-			}()
 			simulator := &countedSimulator{}
 			engine := newTestEngine(t, wrapped, simulator, uuid.New())
+			release := sync.OnceFunc(func() { close(wrapped.stopRelease) })
+			defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, nil, "test_cleanup") }()
 			created, err := engine.Create(context.Background(), command(300))
 			if err != nil {
 				t.Fatal(err)
@@ -366,7 +379,7 @@ func TestUnknownCommittedStartResultDoesNotClaimSavedOrRestart(t *testing.T) {
 					t.Fatalf("confirmed action: %+v %v", action, err)
 				}
 			}
-			close(wrapped.stopRelease)
+			release()
 			waitFor(t, engine, func(state State) bool { return state.Record.SaveStatus == "saved" })
 			if err := engine.Refresh(context.Background()); err != nil {
 				t.Fatal(err)
@@ -436,7 +449,7 @@ func TestEngineUsesReportedStartResults(t *testing.T) {
 			confirmDone := make(chan error, 1)
 			finished := make(chan struct{})
 			release := sync.OnceFunc(func() { close(wrapped.release) })
-			defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, finished) }()
+			defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, finished, "test_cleanup") }()
 			go func() {
 				defer close(finished)
 				_, err := engine.Confirm(context.Background(), id, state.PendingAction.ActionId, contract.ConfirmActionCommand{CommandId: uuid.New(), ExpectedRevision: 2})

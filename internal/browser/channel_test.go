@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,103 +46,139 @@ func (c *delayedCloseConn) Close() error {
 	return c.Conn.Close()
 }
 
-func TestConcurrentRevocationWaitsForChannelClosure(t *testing.T) {
+type blockedChannelTest struct {
+	ctx      context.Context
+	listener *delayedCloseListener
+	conn     *websocket.Conn
+	release  func()
+	revoke   func() <-chan struct{}
+}
+
+func openBlockedChannel(t *testing.T) blockedChannelTest {
+	t.Helper()
 	var handler http.Handler
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
+	entered, handlerDone := make(chan struct{}), make(chan struct{})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		defer close(handlerDone)
+		handler.ServeHTTP(w, r)
+	}))
 	listener := &delayedCloseListener{Listener: server.Listener, entered: make(chan struct{}), release: make(chan struct{})}
 	server.Listener = listener
-	defer server.Close()
+	release := sync.OnceFunc(func() { close(listener.release) })
 	s, err := newSession(listener.Addr().String())
 	if err != nil {
+		server.Close()
 		t.Fatal(err)
 	}
 	fake := &routeService{}
 	handler = newRoutes(s, fake, fake)
-	server.Start()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	var conn *websocket.Conn
+	var revokes []<-chan struct{}
+	revoke := func() <-chan struct{} {
+		done := make(chan struct{})
+		revokes = append(revokes, done)
+		go func() { s.revoke(); close(done) }()
+		return done
+	}
+	// A hijacked WebSocket is not joined by httptest.Server.Close.
+	t.Cleanup(func() {
+		release()
+		cancel()
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if len(revokes) == 0 {
+			revoke()
+		}
+		for _, done := range revokes {
+			select {
+			case <-done:
+			case <-cleanup.Done():
+				t.Error("channel revoke did not finish during cleanup")
+				_ = listener.Close()
+				return
+			}
+		}
+		// On a failed dial there may be no handler to join. A late ordinary request
+		// cannot upgrade after revoke; Server.Close joins it instead.
+		select {
+		case <-entered:
+			select {
+			case <-handlerDone:
+			case <-cleanup.Done():
+				t.Error("channel handler did not finish during cleanup")
+				_ = listener.Close()
+				return
+			}
+		default:
+		}
+		if conn != nil {
+			_ = conn.CloseNow()
+		}
+		server.Close()
+	})
+	server.Start()
 	headers := http.Header{"Origin": []string{server.URL}}
-	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/session/stream", &websocket.DialOptions{HTTPHeader: headers, Subprotocols: []string{"gk80-v1"}})
+	conn, _, err = websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/session/stream", &websocket.DialOptions{HTTPHeader: headers, Subprotocols: []string{"gk80-v1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = conn.CloseNow() }()
 	if _, _, err := conn.Read(ctx); err != nil {
 		t.Fatal(err)
 	}
-	listener.armed.Store(true)
-	first, second := make(chan struct{}), make(chan struct{})
-	go func() { s.revoke(); close(first) }()
+	return blockedChannelTest{ctx: ctx, listener: listener, conn: conn, release: release, revoke: revoke}
+}
+
+func TestConcurrentRevocationWaitsForChannelClosure(t *testing.T) {
+	channel := openBlockedChannel(t)
+	channel.listener.armed.Store(true)
+	first := channel.revoke()
 	select {
-	case <-listener.entered:
-	case <-ctx.Done():
+	case <-channel.listener.entered:
+	case <-channel.ctx.Done():
 		t.Fatal("close did not start")
 	}
-	go func() { s.revoke(); close(second) }()
+	second := channel.revoke()
 	select {
 	case <-second:
-		close(listener.release)
 		t.Fatal("second revoke returned before socket closed")
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(listener.release)
+	channel.release()
 	select {
 	case <-first:
-	case <-ctx.Done():
+	case <-channel.ctx.Done():
 		t.Fatal("first revoke blocked")
 	}
 	select {
 	case <-second:
-	case <-ctx.Done():
+	case <-channel.ctx.Done():
 		t.Fatal("second revoke blocked")
 	}
 }
 
 func TestRevocationWaitsForAlreadyClosingChannel(t *testing.T) {
-	var handler http.Handler
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
-	listener := &delayedCloseListener{Listener: server.Listener, entered: make(chan struct{}), release: make(chan struct{})}
-	server.Listener = listener
-	defer server.Close()
-	s, err := newSession(listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	fake := &routeService{}
-	handler = newRoutes(s, fake, fake)
-	server.Start()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	headers := http.Header{"Origin": []string{server.URL}}
-	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/session/stream", &websocket.DialOptions{HTTPHeader: headers, Subprotocols: []string{"gk80-v1"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = conn.CloseNow() }()
-	if _, _, err := conn.Read(ctx); err != nil {
-		t.Fatal(err)
-	}
-	listener.armed.Store(true)
-	if err := conn.Write(ctx, websocket.MessageText, []byte("unexpected")); err != nil {
+	channel := openBlockedChannel(t)
+	channel.listener.armed.Store(true)
+	if err := channel.conn.Write(channel.ctx, websocket.MessageText, []byte("unexpected")); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case <-listener.entered:
-	case <-ctx.Done():
+	case <-channel.listener.entered:
+	case <-channel.ctx.Done():
 		t.Fatal("close did not start")
 	}
-	done := make(chan struct{})
-	go func() { s.revoke(); close(done) }()
+	done := channel.revoke()
 	select {
 	case <-done:
-		close(listener.release)
 		t.Fatal("revoke returned before socket closed")
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(listener.release)
+	channel.release()
 	select {
 	case <-done:
-	case <-ctx.Done():
+	case <-channel.ctx.Done():
 		t.Fatal("revoke blocked")
 	}
 }

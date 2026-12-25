@@ -31,20 +31,27 @@ func TestLeaseCancellationAfterAdmissionDoesNotUndoResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	engine, err := demo.NewEngine(context.Background(), store, demo.NewSimulator(), uuid.New())
 	if err != nil {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	defer closeGatedCore(t, &cleanupConfirmed, nil, leases)
 	validator, err := contract.NewInputValidator()
 	if err != nil {
 		t.Fatal(err)
 	}
 	handler := &coreHTTP{leases: leases, validator: validator}
 	clientID := uuid.New()
-	request := func(method, body string, leaseID uuid.UUID) (*blockedResponse, context.CancelFunc, <-chan struct{}) {
+	var finishRequest func() bool
+	defer func() {
+		if finishRequest != nil {
+			cleanupConfirmed = finishRequest()
+		}
+	}()
+	request := func(method, body string, leaseID uuid.UUID) (*blockedResponse, context.CancelFunc, func(), <-chan struct{}) {
 		t.Helper()
 		ctx, cancel := context.WithCancel(context.Background())
 		req := httptest.NewRequest(method, "/v1/ui-lease", strings.NewReader(body)).WithContext(ctx)
@@ -56,6 +63,11 @@ func TestLeaseCancellationAfterAdmissionDoesNotUndoResult(t *testing.T) {
 		}
 		response := &blockedResponse{ResponseRecorder: httptest.NewRecorder(), entered: make(chan struct{}), release: make(chan struct{})}
 		done := make(chan struct{})
+		release := sync.OnceFunc(func() { close(response.release) })
+		finishRequest = func() bool {
+			cancel()
+			return finishGatedHTTP(t, handler, release, done)
+		}
 		go func() { handler.lease(response, req); close(done) }()
 		select {
 		case <-response.entered:
@@ -63,9 +75,9 @@ func TestLeaseCancellationAfterAdmissionDoesNotUndoResult(t *testing.T) {
 			cancel()
 			t.Fatal("response did not reach admitted state")
 		}
-		return response, cancel, done
+		return response, cancel, release, done
 	}
-	response, cancel, done := request(http.MethodPost, fmt.Sprintf(`{"clientId":%q}`, clientID), uuid.Nil)
+	response, cancel, release, done := request(http.MethodPost, fmt.Sprintf(`{"clientId":%q}`, clientID), uuid.Nil)
 	leases.mu.Lock()
 	lease := leases.current
 	leases.mu.Unlock()
@@ -73,7 +85,7 @@ func TestLeaseCancellationAfterAdmissionDoesNotUndoResult(t *testing.T) {
 		t.Fatal("acquire not admitted")
 	}
 	cancel()
-	close(response.release)
+	release()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -86,7 +98,7 @@ func TestLeaseCancellationAfterAdmissionDoesNotUndoResult(t *testing.T) {
 	before := lease.expiresAt
 	leases.duration = 2 * time.Minute
 	leases.mu.Unlock()
-	response, cancel, done = request(http.MethodPut, "", lease.id)
+	response, cancel, release, done = request(http.MethodPut, "", lease.id)
 	leases.mu.Lock()
 	renewed := lease.expiresAt
 	leases.mu.Unlock()
@@ -94,7 +106,7 @@ func TestLeaseCancellationAfterAdmissionDoesNotUndoResult(t *testing.T) {
 		t.Fatal("renew not admitted")
 	}
 	cancel()
-	close(response.release)
+	release()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -213,17 +225,15 @@ func TestHTTPCancelledRenewWhileEngineBusyKeepsActiveTest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	port := &gatedReadiness{Equipment: demo.NewSimulator(), entered: make(chan struct{}), release: make(chan struct{})}
-	var releaseOnce sync.Once
-	releaseGate := func() { releaseOnce.Do(func() { close(port.release) }) }
-	defer releaseGate()
 	engine, err := demo.NewEngine(context.Background(), store, port, uuid.New())
 	if err != nil {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	defer closeGatedCore(t, &cleanupConfirmed, engine, leases)
 	lease, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatal(err)
@@ -244,8 +254,26 @@ func TestHTTPCancelledRenewWhileEngineBusyKeepsActiveTest(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := lease.expiresAt
-	port.block.Store(true)
+	releaseGate := sync.OnceFunc(func() { close(port.release) })
 	readinessDone := make(chan struct{})
+	handler := &coreHTTP{secret: "secret", leases: leases}
+	var server *httptest.Server
+	var clientFinished chan struct{}
+	defer func() {
+		releaseGate()
+		if server != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := server.Config.Shutdown(ctx); err != nil {
+				t.Errorf("gated HTTP server shutdown unconfirmed; Store.Close skipped: %v", err)
+				cleanupConfirmed = false
+				return
+			}
+			server.Close()
+		}
+		cleanupConfirmed = finishGatedHTTP(t, handler, releaseGate, readinessDone, clientFinished)
+	}()
+	port.block.Store(true)
 	go func() { _, _ = engine.Readiness(id); close(readinessDone) }()
 	select {
 	case <-port.entered:
@@ -255,14 +283,12 @@ func TestHTTPCancelledRenewWhileEngineBusyKeepsActiveTest(t *testing.T) {
 	}
 	checked, served := make(chan struct{}), make(chan struct{})
 	serverContext := make(chan context.Context, 1)
-	handler := &coreHTTP{secret: "secret", leases: leases}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serverContext <- r.Context()
 		observed := &observedLeaseContext{Context: r.Context(), checked: checked, target: 3}
 		handler.ServeHTTP(w, r.WithContext(observed))
 		close(served)
 	}))
-	defer func() { releaseGate(); server.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, server.URL+"/v1/ui-lease", nil)
@@ -272,7 +298,9 @@ func TestHTTPCancelledRenewWhileEngineBusyKeepsActiveTest(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret")
 	req.Header.Set(leaseHeader, lease.id.String())
 	done := make(chan error, 1)
+	clientFinished = make(chan struct{})
 	go func() {
+		defer close(clientFinished)
 		response, err := server.Client().Do(req)
 		if response != nil {
 			_ = response.Body.Close()
@@ -329,11 +357,6 @@ func TestHTTPCancelledRenewWhileEngineBusyKeepsActiveTest(t *testing.T) {
 	}
 	if _, err := lease.controller.Stop(context.Background(), id, state.Record.StopCommandId); err != nil {
 		t.Fatalf("stop: %v", err)
-	}
-	shutdown, finish := context.WithTimeout(context.Background(), 5*time.Second)
-	defer finish()
-	if err := engine.Shutdown(shutdown, "owner_lost"); err != nil {
-		t.Fatal(err)
 	}
 }
 
