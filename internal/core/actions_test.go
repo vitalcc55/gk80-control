@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +17,68 @@ import (
 	"github.com/vitalcc55/gk80-control/internal/demo"
 	"github.com/vitalcc55/gk80-control/internal/storage"
 )
+
+// Release the test's artificial gate before waiting for both request delivery
+// and the actual Core workers, which can outlive an HTTP timeout.
+func finishGatedHTTP(t *testing.T, handler *coreHTTP, release func(), requests ...<-chan struct{}) bool {
+	t.Helper()
+	release()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, done := range requests {
+		if done == nil {
+			continue // The second request may not have been launched yet.
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Error("gated HTTP request did not finish during cleanup; Store.Close skipped")
+			return false
+		}
+	}
+	select {
+	case <-handler.stopWorkers():
+	case <-ctx.Done():
+		t.Error("gated Core workers did not finish during cleanup; Store.Close skipped")
+		return false
+	}
+	return true
+}
+
+// Only close SQLite after its fixture's actual worker ownership is resolved.
+// A false result leaves the Store open; testing.TempDir may still attempt removal.
+func closeConfirmedStore(t *testing.T, store *storage.Store, confirmed *bool) {
+	t.Helper()
+	if !*confirmed {
+		return
+	}
+	if err := store.Close(); err != nil {
+		t.Errorf("close fixture Store: %v", err)
+	}
+}
+
+// Retire the Core's dependent resources only after its request workers drain.
+// Some fixtures already confirm Engine shutdown explicitly or have no active Engine work.
+func closeGatedCore(t *testing.T, confirmed *bool, engine *demo.Engine, leases *uiLeases) {
+	t.Helper()
+	if !*confirmed {
+		return
+	}
+	if engine != nil && !shutdownGatedEngine(t, engine) {
+		*confirmed = false
+		return
+	}
+	leases.close()
+}
+
+func shutdownGatedEngine(t *testing.T, engine *demo.Engine) bool {
+	t.Helper()
+	if err := engine.Shutdown(context.Background(), "owner_lost"); err != nil {
+		t.Errorf("gated Engine shutdown unconfirmed; Store.Close skipped: %v", err)
+		return false
+	}
+	return true
+}
 
 type gatedReadiness struct {
 	demo.Equipment
@@ -148,7 +211,8 @@ func TestReadinessRejectsConcurrentStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	port := &gatedReadiness{Equipment: demo.NewSimulator(), entered: make(chan struct{}), release: make(chan struct{})}
 	engine, err := demo.NewEngine(context.Background(), store, port, uuid.New())
 	if err != nil {
@@ -159,7 +223,7 @@ func TestReadinessRejectsConcurrentStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	defer closeGatedCore(t, &cleanupConfirmed, engine, leases)
 	lease, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +245,12 @@ func TestReadinessRejectsConcurrentStart(t *testing.T) {
 	}
 	port.block.Store(true)
 	readinessDone := make(chan int, 1)
+	readinessFinished := make(chan struct{})
+	var startFinished chan struct{}
+	release := sync.OnceFunc(func() { close(port.release) })
+	defer func() { cleanupConfirmed = finishGatedHTTP(t, handler, release, readinessFinished, startFinished) }()
 	go func() {
+		defer close(readinessFinished)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request(http.MethodGet, "/v1/tests/"+id.String()+"/readiness", ""))
 		readinessDone <- response.Code
@@ -192,8 +261,10 @@ func TestReadinessRejectsConcurrentStart(t *testing.T) {
 		t.Fatal("readiness did not start")
 	}
 	startDone := make(chan int, 1)
+	startFinished = make(chan struct{})
 	body := `{"commandId":"` + uuid.NewString() + `","expectedRevision":1,"valveClosed":true,"connectionConfirmed":true}`
 	go func() {
+		defer close(startFinished)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request(http.MethodPost, "/v1/tests/"+id.String()+"/start", body))
 		startDone <- response.Code
@@ -207,22 +278,16 @@ func TestReadinessRejectsConcurrentStart(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			close(port.release)
 			t.Fatal("start did not register")
 		}
 		time.Sleep(time.Millisecond)
 	}
-	close(port.release)
+	release()
 	if code := <-readinessDone; code != http.StatusServiceUnavailable {
 		t.Fatalf("unstable readiness: %d", code)
 	}
 	if code := <-startDone; code != http.StatusAccepted {
 		t.Fatalf("start: %d", code)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := engine.Shutdown(ctx, "owner_lost"); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -307,7 +372,8 @@ func TestStartUnknownResponseThenConfirmedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldStartCommit{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	engine, err := demo.NewEngine(context.Background(), held, demo.NewSimulator(), uuid.New())
 	if err != nil {
@@ -318,7 +384,7 @@ func TestStartUnknownResponseThenConfirmedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	defer closeGatedCore(t, &cleanupConfirmed, engine, leases)
 	lease, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatal(err)
@@ -341,7 +407,11 @@ func TestStartUnknownResponseThenConfirmedSnapshot(t *testing.T) {
 	}
 	body := `{"commandId":"` + commandID.String() + `","expectedRevision":1,"valveClosed":true,"connectionConfirmed":true}`
 	done := make(chan int, 1)
+	finished := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held.release) })
+	defer func() { cleanupConfirmed = finishGatedHTTP(t, handler, release, finished) }()
 	go func() {
+		defer close(finished)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request(http.MethodPost, "/v1/tests/"+id.String()+"/start", body))
 		done <- response.Code
@@ -370,7 +440,7 @@ func TestStartUnknownResponseThenConfirmedSnapshot(t *testing.T) {
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("stale snapshot: %d", response.Code)
 	}
-	close(held.release)
+	release()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		response = httptest.NewRecorder()
@@ -383,11 +453,6 @@ func TestStartUnknownResponseThenConfirmedSnapshot(t *testing.T) {
 			t.Fatal("snapshot did not recover")
 		}
 		time.Sleep(5 * time.Millisecond)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := engine.Shutdown(ctx, "owner_lost"); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -409,7 +474,8 @@ func TestRevokedConfirmDoesNotStartSimulatorAfterCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldConfirmCommit{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	port := &countedEquipment{Equipment: demo.NewSimulator()}
 	engine, err := demo.NewEngine(context.Background(), held, port, uuid.New())
@@ -421,7 +487,8 @@ func TestRevokedConfirmDoesNotStartSimulatorAfterCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	pendingShutdown := engine
+	defer func() { closeGatedCore(t, &cleanupConfirmed, pendingShutdown, leases) }()
 	lease, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatal(err)
@@ -446,7 +513,20 @@ func TestRevokedConfirmDoesNotStartSimulatorAfterCommit(t *testing.T) {
 	req.Header.Set(leaseHeader, lease.id.String())
 	req.Header.Set("Content-Type", "application/json")
 	done := make(chan int, 1)
-	go func() { response := httptest.NewRecorder(); handler.ServeHTTP(response, req); done <- response.Code }()
+	finished := make(chan struct{})
+	finish := sync.OnceValue(func() bool {
+		return finishGatedHTTP(t, handler, func() { close(held.release) }, finished) && shutdownGatedEngine(t, engine)
+	})
+	defer func() {
+		cleanupConfirmed = finish()
+		pendingShutdown = nil // finish already attempted the Engine shutdown, if safe.
+	}()
+	go func() {
+		defer close(finished)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		done <- response.Code
+	}()
 	select {
 	case <-held.entered:
 	case <-time.After(5 * time.Second):
@@ -463,11 +543,8 @@ func TestRevokedConfirmDoesNotStartSimulatorAfterCommit(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("revoked HTTP did not return")
 	}
-	close(held.release)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := engine.Shutdown(ctx, "owner_lost"); err != nil {
-		t.Fatal(err)
+	if !finish() {
+		return
 	}
 	if port.starts.Load() != 0 || port.stops.Load() != 1 {
 		t.Fatalf("simulator starts=%d stops=%d", port.starts.Load(), port.stops.Load())

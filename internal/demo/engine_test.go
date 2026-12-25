@@ -713,13 +713,45 @@ func (*countedSimulator) Observe(time.Duration) (float64, float64, float64, erro
 func (s *countedSimulator) Stop() error   { s.stops.Add(1); return nil }
 func (s *countedSimulator) Finish() error { s.finishes.Add(1); return nil }
 
+// Only close SQLite after its fixture's actual worker ownership is resolved.
+// A false result leaves the Store open; testing.TempDir may still attempt removal.
+func closeConfirmedStore(t *testing.T, store *storage.Store, confirmed *bool) {
+	t.Helper()
+	if !*confirmed {
+		return
+	}
+	if err := store.Close(); err != nil {
+		t.Errorf("close fixture Store: %v", err)
+	}
+}
+
+// The simulation's own shutdown must follow removal of any artificial gate.
+func finishGatedEngine(t *testing.T, engine *Engine, release func(), callDone <-chan struct{}) bool {
+	t.Helper()
+	release()
+	if callDone != nil {
+		select {
+		case <-callDone:
+		case <-time.After(5 * time.Second):
+			t.Error("gated Engine call did not finish during cleanup; Store.Close skipped")
+			return false
+		}
+	}
+	if err := engine.Shutdown(context.Background(), "test_cleanup"); err != nil {
+		t.Errorf("gated Engine shutdown unconfirmed; Store.Close skipped: %v", err)
+		return false
+	}
+	return true
+}
+
 func TestStopDoesNotWaitForDelayedStartAndPreventsLateStart(t *testing.T) {
 	ctx := context.Background()
 	store, err := storage.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	delayed := &stalledStart{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	simulator := &countedSimulator{}
 	engine := newTestEngine(t, delayed, simulator, uuid.New())
@@ -733,6 +765,8 @@ func TestStopDoesNotWaitForDelayedStartAndPreventsLateStart(t *testing.T) {
 		t.Fatal("missing active record")
 	}
 	startDone := make(chan struct{})
+	release := sync.OnceFunc(func() { close(delayed.release) })
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, startDone) }()
 	go func() {
 		_, _ = engine.Start(ctx, id, contract.StartTestCommand{CommandId: uuid.New(), ExpectedRevision: 1, ValveClosed: true, ConnectionConfirmed: true})
 		close(startDone)
@@ -749,7 +783,7 @@ func TestStopDoesNotWaitForDelayedStartAndPreventsLateStart(t *testing.T) {
 	if _, err := engine.Stop(ctx, id, initial.Record.StopCommandId); err != nil {
 		t.Fatalf("stop replay: %v", err)
 	}
-	close(delayed.release)
+	release()
 	<-startDone
 	if simulator.starts.Load() != 0 || simulator.stops.Load() != 1 {
 		t.Fatalf("late or repeated effect: starts=%d stops=%d", simulator.starts.Load(), simulator.stops.Load())
@@ -773,16 +807,13 @@ func TestNaturalCompletionStopsWhenMeasurementWriteStalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	blocked := &blockedSamples{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
-	released := false
-	defer func() {
-		if !released {
-			close(blocked.release)
-		}
-	}()
 	simulator := &countedSimulator{}
 	engine := newTestEngine(t, blocked, simulator, uuid.New())
+	release := sync.OnceFunc(func() { close(blocked.release) })
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, nil) }()
 	created, err := engine.Create(ctx, command(300))
 	if err != nil || created.TestId == nil {
 		t.Fatalf("create: %v", err)
@@ -812,8 +843,7 @@ func TestNaturalCompletionStopsWhenMeasurementWriteStalls(t *testing.T) {
 	if unknown.Record.Outcome != "interrupted" {
 		t.Fatalf("unknown save: %+v", unknown.Record)
 	}
-	close(blocked.release)
-	released = true
+	release()
 	result := waitFor(t, engine, func(state State) bool { return state.Record != nil && state.Record.SaveStatus == "saved" })
 	if simulator.stops.Load() != 1 || result.Record.Outcome != "interrupted" {
 		t.Fatalf("saved stop: %+v", result.Record)
@@ -864,10 +894,13 @@ func TestStopBypassesBlockedMeasurementStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	blocked := &blockedSamples{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	simulator := &countedSimulator{}
 	engine := newTestEngine(t, blocked, simulator, uuid.New())
+	release := sync.OnceFunc(func() { close(blocked.release) })
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, nil) }()
 	created, err := engine.Create(ctx, command(60))
 	if err != nil || created.TestId == nil {
 		t.Fatalf("create: %v", err)
@@ -898,7 +931,7 @@ func TestStopBypassesBlockedMeasurementStorage(t *testing.T) {
 		t.Fatalf("duplicate stop: %v", err)
 	}
 	waitFor(t, engine, func(state State) bool { return state.Record != nil && state.Record.SaveStatus == "unknown" })
-	close(blocked.release)
+	release()
 	waitFor(t, engine, func(state State) bool { return state.Record != nil && state.Record.SaveStatus == "saved" })
 	samples, err := store.Measurements(ctx, id, 0, 100)
 	if err != nil || len(samples) < 6 {
@@ -1519,10 +1552,13 @@ func TestShutdownStopsSimulatorWithoutWaitingForBlockedWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	blocked := &blockedSamples{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
 	sim := &countedSimulator{}
 	engine := newTestEngine(t, blocked, sim, uuid.New())
+	release := sync.OnceFunc(func() { close(blocked.release) })
+	defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, nil) }()
 	created, err := engine.Create(context.Background(), command(60))
 	if err != nil || created.TestId == nil {
 		t.Fatalf("create: %v", err)
@@ -1553,7 +1589,7 @@ func TestShutdownStopsSimulatorWithoutWaitingForBlockedWriter(t *testing.T) {
 	if sim.stops.Load() != 1 || engine.State().Record.SaveStatus == "saved" {
 		t.Fatalf("shutdown falsely confirmed: %+v", engine.State())
 	}
-	close(blocked.release)
+	release()
 	waitFor(t, engine, func(state State) bool {
 		return state.Record != nil && state.Record.Stage == "finished" && state.Record.SaveStatus == "saved"
 	})
