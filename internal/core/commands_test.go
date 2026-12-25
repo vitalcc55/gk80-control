@@ -43,7 +43,8 @@ func TestRevokedOwnerCannotRegisterCreateAfterDelayedBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	engine, err := demo.NewEngine(context.Background(), store, demo.NewSimulator(), uuid.New())
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +54,7 @@ func TestRevokedOwnerCannotRegisterCreateAfterDelayedBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	defer closeGatedCore(t, &cleanupConfirmed, engine, leases)
 	lease, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +68,15 @@ func TestRevokedOwnerCannotRegisterCreateAfterDelayedBody(t *testing.T) {
 	req.Header.Set(leaseHeader, lease.id.String())
 	req.Header.Set("Content-Type", "application/json")
 	done := make(chan int, 1)
-	go func() { response := httptest.NewRecorder(); handler.ServeHTTP(response, req); done <- response.Code }()
+	finished := make(chan struct{})
+	release := sync.OnceFunc(func() { close(delayed.release) })
+	defer func() { cleanupConfirmed = finishGatedHTTP(t, handler, release, finished) }()
+	go func() {
+		defer close(finished)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		done <- response.Code
+	}()
 	select {
 	case <-delayed.entered:
 	case <-time.After(5 * time.Second):
@@ -79,7 +88,7 @@ func TestRevokedOwnerCannotRegisterCreateAfterDelayedBody(t *testing.T) {
 	if _, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil); err != nil {
 		t.Fatal(err)
 	}
-	close(delayed.release)
+	release()
 	if code := <-done; code != http.StatusForbidden {
 		t.Fatalf("revoked request: %d", code)
 	}
@@ -198,7 +207,8 @@ func TestStoredReplayWinsOverConcurrentConflictingLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	validator, err := contract.NewInputValidator()
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +231,7 @@ func TestStoredReplayWinsOverConcurrentConflictingLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	defer closeGatedCore(t, &cleanupConfirmed, engine, leases)
 	lease, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatal(err)
@@ -235,7 +245,11 @@ func TestStoredReplayWinsOverConcurrentConflictingLookup(t *testing.T) {
 		return req
 	}
 	conflictDone := make(chan int, 1)
+	finished := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held.release) })
+	defer func() { cleanupConfirmed = finishGatedHTTP(t, handler, release, finished) }()
 	go func() {
+		defer close(finished)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request(strings.Replace(body, `"areaM2":1,`, `"areaM2":1.0000000000000001,`, 1)))
 		conflictDone <- response.Code
@@ -251,7 +265,7 @@ func TestStoredReplayWinsOverConcurrentConflictingLookup(t *testing.T) {
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &repeated) != nil || repeated.TestId == nil || created.TestId == nil || *repeated.TestId != *created.TestId {
 		t.Fatalf("stored replay: %d %s", response.Code, response.Body.String())
 	}
-	close(held.release)
+	release()
 	if code := <-conflictDone; code != http.StatusConflict {
 		t.Fatalf("conflict: %d", code)
 	}
@@ -395,7 +409,8 @@ func testCommandStatusAcrossCreate(t *testing.T, sameID bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	engine, err := demo.NewEngine(context.Background(), store, demo.NewSimulator(), uuid.New())
 	if err != nil {
 		t.Fatal(err)
@@ -405,7 +420,7 @@ func testCommandStatusAcrossCreate(t *testing.T, sameID bool) {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	defer closeGatedCore(t, &cleanupConfirmed, engine, leases)
 	lease, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatal(err)
@@ -427,7 +442,11 @@ func testCommandStatusAcrossCreate(t *testing.T, sameID bool) {
 		return req
 	}
 	statusDone := make(chan *httptest.ResponseRecorder, 1)
+	finished := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held.release) })
+	defer func() { cleanupConfirmed = finishGatedHTTP(t, handler, release, finished) }()
 	go func() {
+		defer close(finished)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request(http.MethodGet, "/v1/commands/"+id.String(), ""))
 		statusDone <- response
@@ -443,7 +462,7 @@ func testCommandStatusAcrossCreate(t *testing.T, sameID bool) {
 	if create.Code != http.StatusOK {
 		t.Fatalf("create: %d %s", create.Code, create.Body.String())
 	}
-	close(held.release)
+	release()
 	response := <-statusDone
 	var status contract.CommandStatus
 	if sameID && (response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &status) != nil || status.Status != "completed") {
@@ -451,11 +470,6 @@ func testCommandStatusAcrossCreate(t *testing.T, sameID bool) {
 	}
 	if !sameID && response.Code != http.StatusNotFound {
 		t.Fatalf("unrelated command: %d %s", response.Code, response.Body.String())
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := engine.Shutdown(ctx, "owner_lost"); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -473,7 +487,8 @@ func testCanceledCreateLookup(t *testing.T, blockAt int32) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldCreateLookup{Store: store, entered: make(chan struct{}), release: make(chan struct{}), blockAt: blockAt}
 	engine, err := demo.NewEngine(context.Background(), held, demo.NewSimulator(), uuid.New())
 	if err != nil {
@@ -484,7 +499,7 @@ func testCanceledCreateLookup(t *testing.T, blockAt int32) {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	defer closeGatedCore(t, &cleanupConfirmed, engine, leases)
 	lease, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatal(err)
@@ -507,7 +522,11 @@ func testCanceledCreateLookup(t *testing.T, blockAt int32) {
 	}
 	held.block.Store(true)
 	done := make(chan int, 1)
+	finished := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held.release) })
+	defer func() { cleanupConfirmed = finishGatedHTTP(t, handler, release, finished) }()
 	go func() {
+		defer close(finished)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request(http.MethodPost, "/v1/tests", body))
 		done <- response.Code
@@ -537,7 +556,7 @@ func testCanceledCreateLookup(t *testing.T, blockAt int32) {
 		t.Fatal("stuck lookup was reported drained")
 	default:
 	}
-	close(held.release)
+	release()
 	select {
 	case <-workersDone:
 	case <-time.After(5 * time.Second):
@@ -545,11 +564,6 @@ func testCanceledCreateLookup(t *testing.T, blockAt int32) {
 	}
 	if _, err := store.Command(context.Background(), id); !errors.Is(err, storage.ErrCommandNotFound) {
 		t.Fatalf("canceled create wrote command: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := engine.Shutdown(ctx, "owner_lost"); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -650,14 +664,9 @@ func TestUnknownCreateThenConfirmedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	held := &heldCreateWrite{Store: store, entered: make(chan struct{}), release: make(chan struct{})}
-	released := false
-	defer func() {
-		if !released {
-			close(held.release)
-		}
-	}()
 	engine, err := demo.NewEngine(context.Background(), held, demo.NewSimulator(), uuid.New())
 	if err != nil {
 		t.Fatal(err)
@@ -667,7 +676,7 @@ func TestUnknownCreateThenConfirmedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	defer closeGatedCore(t, &cleanupConfirmed, engine, leases)
 	lease, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatal(err)
@@ -685,6 +694,8 @@ func TestUnknownCreateThenConfirmedSnapshot(t *testing.T) {
 		return req
 	}
 	done := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held.release) })
+	defer func() { cleanupConfirmed = finishGatedHTTP(t, handler, release, done) }()
 	go func() { handler.ServeHTTP(httptest.NewRecorder(), request("POST", "/v1/tests", body)); close(done) }()
 	select {
 	case <-held.entered:
@@ -702,8 +713,7 @@ func TestUnknownCreateThenConfirmedSnapshot(t *testing.T) {
 	if snapshotResponse.Code != http.StatusServiceUnavailable {
 		t.Fatalf("snapshot while unresolved: %d", snapshotResponse.Code)
 	}
-	close(held.release)
-	released = true
+	release()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -714,11 +724,6 @@ func TestUnknownCreateThenConfirmedSnapshot(t *testing.T) {
 	var snapshot contract.Snapshot
 	if snapshotResponse.Code != http.StatusOK || json.Unmarshal(snapshotResponse.Body.Bytes(), &snapshot) != nil || snapshot.ActiveTest == nil {
 		t.Fatalf("confirmed snapshot: %d %s", snapshotResponse.Code, snapshotResponse.Body.String())
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := engine.Shutdown(ctx, "owner_lost"); err != nil {
-		t.Fatal(err)
 	}
 }
 

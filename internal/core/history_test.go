@@ -140,13 +140,14 @@ func TestHistoryWorkerTracksResponseDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	cleanupConfirmed := true
+	defer closeConfirmedStore(t, store, &cleanupConfirmed)
 	engine, err := demo.NewEngine(context.Background(), store, demo.NewSimulator(), uuid.New())
 	if err != nil {
 		t.Fatal(err)
 	}
 	leases := newUILeases(engine, time.Minute)
-	defer leases.close()
+	defer closeGatedCore(t, &cleanupConfirmed, nil, leases)
 	owner, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatal(err)
@@ -157,6 +158,8 @@ func TestHistoryWorkerTracksResponseDelivery(t *testing.T) {
 	req.Header.Set(leaseHeader, owner.id.String())
 	response := &blockedResponse{ResponseRecorder: httptest.NewRecorder(), entered: make(chan struct{}), release: make(chan struct{})}
 	done := make(chan struct{})
+	release := sync.OnceFunc(func() { close(response.release) })
+	defer func() { cleanupConfirmed = finishGatedHTTP(t, handler, release, done) }()
 	go func() { handler.ServeHTTP(response, req); close(done) }()
 	select {
 	case <-response.entered:
@@ -169,7 +172,7 @@ func TestHistoryWorkerTracksResponseDelivery(t *testing.T) {
 		t.Fatal("response delivery was not tracked")
 	default:
 	}
-	close(response.release)
+	release()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -212,13 +215,14 @@ func TestHistoryRevocationAndBlockedReadRemainBounded(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = store.Close() }()
+			cleanupConfirmed := true
+			defer closeConfirmedStore(t, store, &cleanupConfirmed)
 			engine, err := demo.NewEngine(context.Background(), store, demo.NewSimulator(), uuid.New())
 			if err != nil {
 				t.Fatal(err)
 			}
 			leases := newUILeases(engine, time.Minute)
-			defer leases.close()
+			defer closeGatedCore(t, &cleanupConfirmed, nil, leases)
 			owner, err := leases.acquire(context.Background(), uuid.New(), uuid.Nil)
 			if err != nil {
 				t.Fatal(err)
@@ -229,7 +233,15 @@ func TestHistoryRevocationAndBlockedReadRemainBounded(t *testing.T) {
 			req.Header.Set("Authorization", "Bearer secret")
 			req.Header.Set(leaseHeader, owner.id.String())
 			done := make(chan *httptest.ResponseRecorder, 1)
-			go func() { response := httptest.NewRecorder(); handler.ServeHTTP(response, req); done <- response }()
+			finished := make(chan struct{})
+			release := sync.OnceFunc(func() { close(reader.release) })
+			defer func() { cleanupConfirmed = finishGatedHTTP(t, handler, release, finished) }()
+			go func() {
+				defer close(finished)
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, req)
+				done <- response
+			}()
 			select {
 			case <-reader.entered:
 			case <-time.After(5 * time.Second):
@@ -261,7 +273,7 @@ func TestHistoryRevocationAndBlockedReadRemainBounded(t *testing.T) {
 				t.Fatal("blocked reader was not tracked")
 			default:
 			}
-			close(reader.release)
+			release()
 			select {
 			case <-workers:
 			case <-time.After(5 * time.Second):

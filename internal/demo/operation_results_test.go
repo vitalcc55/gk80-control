@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -415,7 +416,8 @@ func TestEngineUsesReportedStartResults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = store.Close() }()
+			cleanupConfirmed := true
+			defer closeConfirmedStore(t, store, &cleanupConfirmed)
 			wrapped := &reportedStartResults{Store: store, entered: make(chan struct{}), release: make(chan struct{}), noOp: noOp}
 			simulator := &countedSimulator{}
 			engine := newTestEngine(t, wrapped, simulator, uuid.New())
@@ -432,7 +434,11 @@ func TestEngineUsesReportedStartResults(t *testing.T) {
 				t.Fatalf("Start result: %+v", state)
 			}
 			confirmDone := make(chan error, 1)
+			finished := make(chan struct{})
+			release := sync.OnceFunc(func() { close(wrapped.release) })
+			defer func() { cleanupConfirmed = finishGatedEngine(t, engine, release, finished) }()
 			go func() {
+				defer close(finished)
 				_, err := engine.Confirm(context.Background(), id, state.PendingAction.ActionId, contract.ConfirmActionCommand{CommandId: uuid.New(), ExpectedRevision: 2})
 				confirmDone <- err
 			}()
@@ -441,16 +447,13 @@ func TestEngineUsesReportedStartResults(t *testing.T) {
 			if state.Revision != 73 || state.PendingAction != nil || state.Record.SaveStatus != "pending" {
 				t.Fatalf("Confirm result and operational start: %+v", state)
 			}
-			close(wrapped.release)
+			release()
 			if err := <-confirmDone; err != nil {
 				t.Fatal(err)
 			}
 			state = engine.State()
 			if state.Revision != 97 || state.Record.Stage != "running" || simulator.starts.Load() != 1 {
 				t.Fatalf("CompleteStart result: %+v starts=%d", state, simulator.starts.Load())
-			}
-			if err := engine.Shutdown(context.Background(), "test_cleanup"); err != nil {
-				t.Fatal(err)
 			}
 		})
 	}
